@@ -1,0 +1,63 @@
+name: Superstore Rider Relay
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Relay rider data to Worker
+        run: |
+          node --input-type=module << 'EOF'
+          const WORKER   = 'https://locus-order-iq.nikhilram29.workers.dev';
+          const DASH_URL = 'https://dash.locus-api.com/v1/client/superstore-devo/extended-rider-search?include=EVENTS&countsOnly=false&pageSize=100';
+
+          const tokenResp = await fetch(WORKER + '/?data=locus-token');
+          const tokenData = await tokenResp.json();
+          if (!tokenData.token) { console.log('No token saved - skipping.'); process.exit(0); }
+
+          const token = tokenData.token;
+          const tokenAgeHours = (Date.now() - new Date(tokenData.savedAt).getTime()) / 3600000;
+          console.log('Token age: ' + tokenAgeHours.toFixed(1) + 'h');
+          if (tokenAgeHours > 11.5) console.log('WARNING: Token close to expiry (>11.5h).');
+
+          const dashResp = await fetch(DASH_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' },
+            body: JSON.stringify({}),
+          });
+          if (!dashResp.ok) {
+            const body = await dashResp.text().catch(() => '');
+            console.error('DASH_URL failed - HTTP ' + dashResp.status + ': ' + body.slice(0, 300));
+            process.exit(1);
+          }
+
+          const data = await dashResp.json();
+          const isTest = n => (n || '').toLowerCase().startsWith('locus');
+          const riders = (data.riders || []).filter(r => !isTest(r.name || r.id || ''));
+          const eff = r => r.riderStatus?.effectiveStatus?.effectiveStatus || '';
+          const delivering = riders.filter(r => eff(r) === 'ACTIVE_AND_EXECUTING').map(r => r.name || r.id);
+          const available  = riders.filter(r => eff(r) === 'ACTIVE_AND_IDLE').map(r => r.name || r.id);
+          const offline    = riders.filter(r => eff(r).startsWith('BUSY')).map(r => r.name || r.id);
+          const rider_hours = riders.map(r => {
+            const durs = r.execution?.durations || {};
+            const execSec = durs.totalExecuting?.duration || durs.executing?.duration || durs.working?.duration || 0;
+            const liveSec = durs.totalLive?.duration || 0;
+            return { name: r.name || r.id, status: eff(r), durationSec: execSec, execSec, liveSec,
+              projectedEnd: r.execution?.projectedTourEnd || null,
+              sessions: durs.totalLive?.timeline?.length || 0, tours: r.metrics?.tourCounts?.total || 0 };
+          }).filter(r => r.durationSec > 0).sort((a, b) => b.durationSec - a.durationSec);
+          console.log('Riders: ' + delivering.length + ' delivering, ' + available.length + ' available, ' + offline.length + ' offline');
+          const postResp = await fetch(WORKER + '/', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rider_hours, delivering, available, offline }),
+          });
+          const result = await postResp.json();
+          if (!result.ok) { console.error('POST failed:', JSON.stringify(result)); process.exit(1); }
+          console.log('Done.');
+          EOF
